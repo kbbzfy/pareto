@@ -26,7 +26,7 @@ DEFAULTS = {
     "epochs": 200, "episodes_per_epoch": 100_000, "batch_size": 64,
     "lr": 1e-4, "weight_decay": 1e-6, "scalarization": "ws", "pref_alpha": 1.0,
     "d": 128, "heads": 8, "layers": 6, "ff": 512, "clip": 10.0,
-    "grad_clip": None, "amp": True, "seed": 1234, "device": "auto",
+    "grad_clip": None, "amp": False, "seed": 1234, "device": "auto",
     "out_dir": "runs/default", "save_every": 10,
 }
 

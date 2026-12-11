@@ -112,3 +112,17 @@ def test_resume_reproduces_uninterrupted_training(tmp_path):
     resumed = torch.load(tmp_path / "resumed" / "epoch-2.pt", weights_only=False)["model"]
     for k in full:
         assert torch.allclose(full[k], resumed[k], atol=1e-6), k
+
+
+def test_encoder_output_depends_on_preference():
+    torch.manual_seed(0)
+    prob = MOTSP(n_obj=2)
+    model = Policy(prob.node_dim, 2, "tsp", layers=3)
+    # make the preference path non-trivial, as after training
+    for layer in model.encoder:
+        for norm in (layer.norm1, layer.norm2):
+            torch.nn.init.normal_(norm.film.weight, std=0.1)
+    inst = prob.generate(4, 20)
+    h1 = model.encode(inst, torch.tensor([[1.0, 0.0]]).expand(4, 2))["h"]
+    h2 = model.encode(inst, torch.tensor([[0.0, 1.0]]).expand(4, 2))["h"]
+    assert ((h1 - h2).norm() / h1.norm()).item() > 0.05

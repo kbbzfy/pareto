@@ -45,7 +45,7 @@ def evaluate(model, problem, inst, n_obj: int, prefs, combos, ref, ideal, method
     if inst.is_cuda:
         torch.cuda.synchronize()
     seconds = time.time() - t0
-    objs = objs.cpu().numpy()
+    objs = objs.float().cpu().numpy()
     hvs = [normalized_hv(o, ref, ideal, problem.maximize) for o in objs]
     return {"hv": float(np.mean(hvs)), "hv_std": float(np.std(hvs)), "seconds": seconds,
             "n_instances": len(objs), "n_prefs": len(prefs), "n_aug": 1 if combos is None else len(combos)}
@@ -72,7 +72,9 @@ def main(argv=None) -> None:
     prefs = uniform_prefs(M, N_PREFS[M]).to(device)
     combos = all_combos(M).to(device) if args.aug == "all" else None
     ref, ideal = hv_points(cfg["problem"], M, n)
-    result = evaluate(model, problem, inst, M, prefs, combos, ref, ideal, cfg["scalarization"], args.max_batch)
+    # evaluate at the precision the model was trained with
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.get("amp", False) and device.type == "cuda"):
+        result = evaluate(model, problem, inst, M, prefs, combos, ref, ideal, cfg["scalarization"], args.max_batch)
     result.update({"ckpt": args.ckpt, "problem": cfg["problem"], "n_obj": M, "n": n, "aug": args.aug})
     print(json.dumps(result, indent=2))
     if args.out:

@@ -1,9 +1,11 @@
 """Preference-conditioned attention policy (POMO backbone + weight embedding).
 
-The preference vector w (M weights on the simplex) is embedded and added to every
-node embedding before the encoder, and to the decoder query, so one model serves
-every decomposed subproblem. This follows the additive weight-embedding idea of
-WE-Add (Chen et al., ICLR 2025); the encoder/decoder follow POMO (Kwon et al., 2020).
+The preference vector w (M weights on the simplex) is embedded once and conditions
+the model in three places: it is added to the initial node embeddings, it sets the
+scale and shift of every instance norm in the encoder (conditional normalisation),
+and it is added to the decoder query. One model therefore serves every decomposed
+subproblem. The encoder/decoder follow POMO (Kwon et al., 2020); the additive input
+embedding follows WE-Add and the feature-wise conditioning WE-CA (Chen et al., ICLR 2025).
 """
 from __future__ import annotations
 
@@ -14,21 +16,37 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+class CondInstanceNorm(nn.Module):
+    """Instance norm whose scale and shift are produced from the preference embedding.
+
+    A preference added to every node embedding is constant across nodes, so a plain
+    instance norm subtracts it away; conditioning the affine parameters after
+    normalisation keeps the preference signal in every layer (FiLM / conditional norm)."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.norm = nn.InstanceNorm1d(d, affine=False)
+        self.film = nn.Linear(d, 2 * d)
+        nn.init.zeros_(self.film.weight)
+        with torch.no_grad():
+            self.film.bias.copy_(torch.cat([torch.ones(d), torch.zeros(d)]))
+
+    def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        gamma, beta = self.film(w).chunk(2, dim=-1)  # (B, 1, d) each
+        return self.norm(x.transpose(1, 2)).transpose(1, 2) * gamma + beta
+
+
 class EncoderLayer(nn.Module):
     def __init__(self, d: int, heads: int, ff: int):
         super().__init__()
         self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
-        self.norm1 = nn.InstanceNorm1d(d, affine=True)
+        self.norm1 = CondInstanceNorm(d)
         self.ff = nn.Sequential(nn.Linear(d, ff), nn.ReLU(), nn.Linear(ff, d))
-        self.norm2 = nn.InstanceNorm1d(d, affine=True)
+        self.norm2 = CondInstanceNorm(d)
 
-    @staticmethod
-    def _norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
-        return norm(x.transpose(1, 2)).transpose(1, 2)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self._norm(self.norm1, x + self.attn(x, x, x, need_weights=False)[0])
-        return self._norm(self.norm2, h + self.ff(h))
+    def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x + self.attn(x, x, x, need_weights=False)[0], w)
+        return self.norm2(h + self.ff(h), w)
 
 
 class Policy(nn.Module):
@@ -50,7 +68,7 @@ class Policy(nn.Module):
         w = self.pref_embed(pref).unsqueeze(1)
         h = self.embed(feats) + w
         for layer in self.encoder:
-            h = layer(h)
+            h = layer(h, w)
         k, v, k_logit = self.kv_proj(h).chunk(3, dim=-1)
         return {"h": h, "w": w, "k": self._heads(k), "v": self._heads(v), "k_logit": k_logit}
 
