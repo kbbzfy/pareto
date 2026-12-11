@@ -100,3 +100,15 @@ def test_batched_sweep_matches_per_preference_loop():
             objs = torch.cat([rollout(model, prob, a, w.expand(3, 2), greedy=True)[0] for a in aug], dim=1)
         best = scalarize(objs, w, maximize=False).argmax(1)
         assert torch.allclose(out[:, wi], objs[torch.arange(3), best], atol=1e-5)
+
+
+def test_resume_reproduces_uninterrupted_training(tmp_path):
+    from moco import train
+    common = ["epochs=2", "episodes_per_epoch=8", "batch_size=4", "n=6", "layers=1", "device=cpu", "save_every=1"]
+    train.main(["--set", *common, f"out_dir={tmp_path / 'full'}"])
+    train.main(["--set", *common, f"out_dir={tmp_path / 'resumed'}",
+                "--resume", str(tmp_path / "full" / "epoch-1.pt")])
+    full = torch.load(tmp_path / "full" / "epoch-2.pt", weights_only=False)["model"]
+    resumed = torch.load(tmp_path / "resumed" / "epoch-2.pt", weights_only=False)["model"]
+    for k in full:
+        assert torch.allclose(full[k], resumed[k], atol=1e-6), k

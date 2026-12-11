@@ -78,8 +78,30 @@ def train_step(model, problem, cfg, optimizer, scaler, device) -> dict:
     return {"loss": loss.item(), "reward": reward.max(dim=1).values.mean().item()}
 
 
+def rng_state() -> dict:
+    state = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng(state: dict | None, seed: int, epoch: int) -> None:
+    """Restore the random streams saved with a checkpoint, so a resumed run continues the same
+    data stream. Checkpoints without saved state get a fresh seed derived from the epoch,
+    so resumed epochs never replay the instances of epoch 1."""
+    if state is None:
+        set_seed(seed + epoch)
+        return
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
 def save(path: Path, model, optimizer, cfg, epoch: int) -> None:
-    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "config": cfg, "epoch": epoch}, path)
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "config": cfg,
+                "epoch": epoch, "rng": rng_state()}, path)
 
 
 def main(argv=None) -> None:
@@ -97,10 +119,11 @@ def main(argv=None) -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     start_epoch = 1
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = ckpt["epoch"] + 1
+        restore_rng(ckpt.get("rng"), cfg["seed"], ckpt["epoch"])
 
     out = Path(cfg["out_dir"])
     out.mkdir(parents=True, exist_ok=True)

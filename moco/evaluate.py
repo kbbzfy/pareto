@@ -21,7 +21,7 @@ from .rollout import solve_sweep, uniform_prefs
 
 
 def load_policy(path: str, device: torch.device):
-    ckpt = torch.load(path, map_location=device)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
     cfg = ckpt["config"]
     problem = make_problem(cfg["problem"], cfg["n_obj"])
     model = Policy(problem.node_dim, cfg["n_obj"], cfg["problem"], d=cfg["d"], heads=cfg["heads"],
