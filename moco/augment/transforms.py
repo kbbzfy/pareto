@@ -2,7 +2,7 @@
 
 The 8 transforms of the unit square (POMO) keep every tour length unchanged. With M
 objectives each coordinate pair can be transformed independently, giving 8**M
-equivalent instances (8 for Bi-TSP, 512 for Tri-TSP). The literature's "-Aug"
+equivalent instances (64 for Bi-TSP, 512 for Tri-TSP). The literature's "-Aug"
 results enumerate all of them; `combos` lets callers pick any subset.
 """
 from __future__ import annotations
@@ -23,6 +23,16 @@ def _transform(xy: torch.Tensor, t: int) -> torch.Tensor:
 
 def all_combos(n_obj: int) -> torch.Tensor:
     return torch.tensor(list(itertools.product(range(N_TRANSFORMS), repeat=n_obj)), dtype=torch.long)
+
+
+def random_combos(n_obj: int, k: int, seed: int = 0) -> torch.Tensor:
+    """k distinct transform combinations drawn uniformly at random; the identity is always kept."""
+    total = N_TRANSFORMS ** n_obj
+    if not 1 <= k <= total:
+        raise ValueError(f"k must be in [1, {total}]")
+    g = torch.Generator().manual_seed(seed)
+    rest = torch.randperm(total - 1, generator=g)[: k - 1] + 1  # index 0 is the identity
+    return all_combos(n_obj)[torch.cat([torch.zeros(1, dtype=torch.long), rest])]
 
 
 def augment(inst: torch.Tensor, combos: torch.Tensor) -> torch.Tensor:

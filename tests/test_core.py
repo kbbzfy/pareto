@@ -126,3 +126,12 @@ def test_encoder_output_depends_on_preference():
     h1 = model.encode(inst, torch.tensor([[1.0, 0.0]]).expand(4, 2))["h"]
     h2 = model.encode(inst, torch.tensor([[0.0, 1.0]]).expand(4, 2))["h"]
     assert ((h1 - h2).norm() / h1.norm()).item() > 0.05
+
+
+def test_random_combos_distinct_with_identity():
+    from moco.augment import random_combos
+    c = random_combos(2, 16, seed=3)
+    assert c.shape == (16, 2)
+    assert (c[0] == 0).all()
+    assert len({tuple(r.tolist()) for r in c}) == 16
+    assert torch.equal(c, random_combos(2, 16, seed=3))

@@ -12,7 +12,7 @@ import time
 import numpy as np
 import torch
 
-from .augment import all_combos
+from .augment import all_combos, random_combos
 from .benchmarks import N_PREFS, hv_points
 from .models import Policy
 from .pareto import normalized_hv
@@ -58,7 +58,9 @@ def main(argv=None) -> None:
     ap.add_argument("--n-instances", type=int, default=200)
     ap.add_argument("--data", help="optional .pt test set (B, n, F)")
     ap.add_argument("--seed", type=int, default=2024)
-    ap.add_argument("--aug", choices=["none", "all"], default="none")
+    ap.add_argument("--aug", default="none",
+                    help="none, all (8**M transforms), or an integer k: k random transforms incl. identity")
+    ap.add_argument("--aug-seed", type=int, default=0, help="seed for picking random transforms")
     ap.add_argument("--max-batch", type=int, default=4096)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--out", help="write the result as JSON")
@@ -70,12 +72,18 @@ def main(argv=None) -> None:
     n, M = args.n or cfg["n"], cfg["n_obj"]
     inst = test_instances(problem, M, n, args.n_instances, args.seed, device, args.data)
     prefs = uniform_prefs(M, N_PREFS[M]).to(device)
-    combos = all_combos(M).to(device) if args.aug == "all" else None
+    if args.aug == "none":
+        combos = None
+    elif args.aug == "all":
+        combos = all_combos(M).to(device)
+    else:
+        combos = random_combos(M, int(args.aug), args.aug_seed).to(device)
     ref, ideal = hv_points(cfg["problem"], M, n)
     # evaluate at the precision the model was trained with
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.get("amp", False) and device.type == "cuda"):
         result = evaluate(model, problem, inst, M, prefs, combos, ref, ideal, cfg["scalarization"], args.max_batch)
-    result.update({"ckpt": args.ckpt, "problem": cfg["problem"], "n_obj": M, "n": n, "aug": args.aug})
+    result.update({"ckpt": args.ckpt, "problem": cfg["problem"], "n_obj": M, "n": n, "aug": args.aug,
+                   "aug_seed": args.aug_seed if args.aug not in ("none", "all") else None})
     print(json.dumps(result, indent=2))
     if args.out:
         with open(args.out, "w") as f:
