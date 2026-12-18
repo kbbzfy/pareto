@@ -46,31 +46,47 @@ def rollout(model, problem, inst: torch.Tensor, pref: torch.Tensor, greedy: bool
 
 
 @torch.no_grad()
-def solve_sweep(model, problem, inst: torch.Tensor, prefs: torch.Tensor,
-                combos: torch.Tensor | None = None, method: str = "ws",
-                ideal: torch.Tensor | None = None, max_batch: int = 4096) -> torch.Tensor:
-    """For every preference, greedy POMO (+ optional instance augmentation); keep the best
-    scalarised solution per instance. Returns objectives (B, W, M).
+def solve_sweep_per_aug(model, problem, inst: torch.Tensor, prefs: torch.Tensor,
+                        combos: torch.Tensor | None = None, method: str = "ws",
+                        ideal: torch.Tensor | None = None, max_batch: int = 4096) -> torch.Tensor:
+    """Greedy POMO for every (instance, preference, augmentation); keep the best scalarised
+    start per row. Returns objectives (B, W, A, M) with A = 1 when combos is None.
 
-    combos: (A, M) transform ids per objective (see augment.transforms); None = no augmentation.
-    max_batch caps (augmentations x instances) per forward pass to bound GPU memory.
+    combos: (A, M) transform ids per objective (see augment.transforms).
+    max_batch caps (preferences x augmentations x instances) per forward pass to bound GPU memory.
     """
     model.eval()
     B, M = inst.size(0), prefs.size(1)
     W = prefs.size(0)
     aug = augment(inst, combos) if combos is not None else inst.unsqueeze(0)  # (A, B, n, F)
     A = aug.size(0)
+    flat = aug.reshape(A * B, *inst.shape[1:])
     rows = W * A * B  # every (preference, augmentation, instance) triple is one batch row
-    objs_all = []
+    best_all = []
     for s in range(0, rows, max_batch):
         idx = torch.arange(s, min(s + max_batch, rows), device=inst.device)
-        w_idx, rest = idx // (A * B), idx % (A * B)
-        chunk = aug.reshape(A * B, *inst.shape[1:])[rest]
-        objs, _, _ = rollout(model, problem, chunk, prefs[w_idx], greedy=True)
-        objs_all.append(objs)
-    P = objs_all[0].size(1)
-    objs = torch.cat(objs_all).view(W, A, B, P, M).permute(2, 0, 1, 3, 4).reshape(B, W, A * P, M)
-    score = scalarize(objs, prefs[None, :, None, :], problem.maximize, method, ideal)  # (B, W, A*P)
+        w = prefs[idx // (A * B)]
+        objs, _, _ = rollout(model, problem, flat[idx % (A * B)], w, greedy=True)  # (R, P, M)
+        score = scalarize(objs, w[:, None, :], problem.maximize, method, ideal)  # (R, P)
+        best = score.argmax(dim=-1)
+        best_all.append(objs.gather(1, best[:, None, None].expand(-1, 1, M)).squeeze(1))
+    return torch.cat(best_all).view(W, A, B, M).permute(2, 0, 1, 3)
+
+
+def solve_sweep(model, problem, inst: torch.Tensor, prefs: torch.Tensor,
+                combos: torch.Tensor | None = None, method: str = "ws",
+                ideal: torch.Tensor | None = None, max_batch: int = 4096) -> torch.Tensor:
+    """For every preference, greedy POMO (+ optional instance augmentation); keep the best
+    scalarised solution per instance. Returns objectives (B, W, M)."""
+    objs = solve_sweep_per_aug(model, problem, inst, prefs, combos, method, ideal, max_batch)
+    return reduce_augs(objs, prefs, problem.maximize, method, ideal)
+
+
+def reduce_augs(objs: torch.Tensor, prefs: torch.Tensor, maximize: bool, method: str = "ws",
+                ideal: torch.Tensor | None = None) -> torch.Tensor:
+    """objs (B, W, A, M) -> (B, W, M): the best scalarised augmentation per preference."""
+    B, W, A, M = objs.shape
+    score = scalarize(objs, prefs[None, :, None, :], maximize, method, ideal)  # (B, W, A)
     best = score.argmax(dim=-1)
     return objs.gather(2, best[..., None, None].expand(B, W, 1, M)).squeeze(2)
 

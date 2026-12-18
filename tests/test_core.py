@@ -135,3 +135,17 @@ def test_random_combos_distinct_with_identity():
     assert (c[0] == 0).all()
     assert len({tuple(r.tolist()) for r in c}) == 16
     assert torch.equal(c, random_combos(2, 16, seed=3))
+
+
+def test_aug_select_bounds():
+    import numpy as np
+    from moco.aug_select import SubsetScorer, run
+    from moco.rollout import uniform_prefs
+    rng = np.random.default_rng(0)
+    objs = (rng.random((6, 11, 8, 2)) * 5 + 10).astype(np.float32)
+    s = SubsetScorer(objs, uniform_prefs(2, 11).numpy(), np.array([35.0, 35.0]), np.array([0.0, 0.0]), False)
+    r = run(s, [1, 2, 8], n_random=3, seed=0)
+    rows = {x["k"]: x for x in r["rows"]}
+    assert rows[1]["oracle"] == rows[1]["random"] == r["base_hv"]
+    assert abs(rows[8]["oracle"] - r["full_hv"]) < 1e-12  # all 8 transforms = full augmentation
+    assert rows[2]["oracle"] >= rows[2]["random"] - 1e-12
