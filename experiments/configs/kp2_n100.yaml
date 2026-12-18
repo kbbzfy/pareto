@@ -1,0 +1,11 @@
+# Standard benchmark setting (PMOCO / WE): 200 epochs x 100k instances, Adam 1e-4, weighted sum.
+# batch_size is reduced for large n so training fits an 8 GB GPU (RTX 5060); raise it if memory allows.
+problem: kp
+n_obj: 2
+n: 100
+epochs: 200
+episodes_per_epoch: 100000
+batch_size: 32
+lr: 1.0e-4
+scalarization: ws
+out_dir: runs/kp2_n100
