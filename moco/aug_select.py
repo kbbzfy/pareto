@@ -8,6 +8,8 @@ compares ways of choosing K of them (the identity is always included):
             instances and scored on the other half (and vice versa)
   oracle    a subset per instance, chosen greedily with that instance's own HV;
             an upper bound for any per-instance selector
+  probeP    a real per-instance selector: all transforms on only P preferences, pick K
+            greedily from that probe, then the full sweep with those K
 
 Example:
     python -m moco.aug_select --ckpt runs/tsp2_n50/last.pt --n 50 --out results/augsel/tsp2_n50.json
@@ -53,10 +55,18 @@ class SubsetScorer:
         self.ref, self.ideal, self.maximize = ref, ideal, maximize
         self.B, self.W, self.A, _ = objs.shape
 
-    def hv(self, b: int, subset) -> float:
+    def hv(self, b: int, subset, pref_idx=None) -> float:
+        """HV of instance b using transforms `subset` (and only preferences `pref_idx`, if given)."""
         subset = np.asarray(subset)
-        pick = subset[self.score[b][:, subset].argmax(axis=1)]  # best transform per preference
-        pts = self.objs[b, np.arange(self.W), pick]
+        w = np.arange(self.W) if pref_idx is None else np.asarray(pref_idx)
+        pick = subset[self.score[b][w][:, subset].argmax(axis=1)]  # best transform per preference
+        pts = self.objs[b, w, pick]
+        if pts.shape[1] == 2:
+            return _normalized_hv_2d(pts, self.ref, self.ideal, self.maximize)
+        return normalized_hv(pts, self.ref, self.ideal, self.maximize)
+
+    def union_hv(self, b: int, subset) -> float:
+        pts = self.objs[b][:, np.asarray(subset)].reshape(-1, self.objs.shape[-1])
         if pts.shape[1] == 2:
             return _normalized_hv_2d(pts, self.ref, self.ideal, self.maximize)
         return normalized_hv(pts, self.ref, self.ideal, self.maximize)
@@ -64,21 +74,26 @@ class SubsetScorer:
     def mean_hv(self, subset, instances) -> float:
         return float(np.mean([self.hv(b, subset) for b in instances]))
 
-    def greedy(self, instances, k_max: int) -> list[int]:
-        """Forward selection from the identity, maximising mean HV over `instances`."""
+    def greedy(self, instances, k_max: int, pref_idx=None) -> list[int]:
+        """Forward selection from the identity, maximising mean HV over `instances`
+        (measured on preferences `pref_idx` only, if given)."""
         chosen = [0]
         while len(chosen) < k_max:
             rest = [a for a in range(self.A) if a not in chosen]
-            gains = [self.mean_hv(chosen + [a], instances) for a in rest]
+            gains = [np.mean([self.hv(b, chosen + [a], pref_idx) for b in instances]) for a in rest]
             chosen.append(rest[int(np.argmax(gains))])
         return chosen
 
 
-def run(scorer: SubsetScorer, ks, n_random: int, seed: int) -> dict:
+def run(scorer: SubsetScorer, ks, n_random: int, seed: int, probes=(3, 5, 11)) -> dict:
     B, A = scorer.B, scorer.A
     allb = range(B)
     base = scorer.mean_hv([0], allb)
     full = scorer.mean_hv(list(range(A)), allb)
+    # HV of every solution found under every transform (non-dominated union instead of the
+    # best weighted sum per preference): how much the usual reduction leaves on the table
+    union = float(np.mean([scorer.union_hv(b, list(range(A))) for b in allb]))
+    base_union = float(np.mean([scorer.union_hv(b, [0]) for b in allb]))
     rng = np.random.default_rng(seed)
     k_max = max(ks)
 
@@ -102,14 +117,29 @@ def run(scorer: SubsetScorer, ks, n_random: int, seed: int) -> dict:
     oracle_orders = [scorer.greedy([b], k_max) for b in allb]
     oracle_hv = {k: float(np.mean([scorer.hv(b, oracle_orders[b][:k]) for b in allb])) for k in ks}
 
+    # probe selector (a real, non-oracle method): run all transforms on only p evenly spaced
+    # preferences, pick each instance's K transforms greedily from that cheap probe, then
+    # solve the full preference sweep with those K. Probe cost = A * p rollouts per instance.
+    probe_hv = {}
+    for p in probes:
+        pidx = np.round(np.linspace(0, scorer.W - 1, p)).astype(int)
+        orders = [scorer.greedy([b], k_max, pidx) for b in allb]
+        for k in ks:
+            probe_hv[(p, k)] = float(np.mean([scorer.hv(b, orders[b][:k]) for b in allb]))
+
     def frac(v):
         return (v - base) / (full - base) if full > base else float("nan")
 
     rows = [{"k": k, "random": random_hv[k][0], "random_std": random_hv[k][1], "fixed": fixed_hv[k],
              "oracle": oracle_hv[k], "random_frac": frac(random_hv[k][0]), "fixed_frac": frac(fixed_hv[k]),
-             "oracle_frac": frac(oracle_hv[k])} for k in ks]
+             "oracle_frac": frac(oracle_hv[k]),
+             **{f"probe{p}": probe_hv[(p, k)] for p in probes},
+             **{f"probe{p}_frac": frac(probe_hv[(p, k)]) for p in probes},
+             # rollout cost relative to no augmentation, counting the probe pass
+             **{f"probe{p}_cost": k + scorer.A * p / scorer.W for p in probes}} for k in ks]
     counts = np.bincount(np.concatenate([o[1:] for o in oracle_orders]), minlength=A)
-    return {"base_hv": base, "full_hv": full, "rows": rows,
+    return {"base_hv": base, "full_hv": full, "base_union_hv": base_union, "full_union_hv": union,
+            "probes": list(probes), "rows": rows,
             "fixed_orders": [list(map(int, o)) for o in fixed_orders],
             "oracle_pick_counts": counts.tolist()}
 
@@ -154,11 +184,14 @@ def main(argv=None):
     result.update({"ckpt": args.ckpt, "n": n, "n_instances": scorer.B, "rollout_seconds": t_roll,
                    "select_seconds": time.time() - t0})
 
-    print(f"n={n}  no-aug {result['base_hv']:.5f}  full {result['full_hv']:.5f}")
-    print(f"{'K':>3} {'random':>9} {'fixed':>9} {'oracle':>9}   (fraction of full gain)")
+    print(f"n={n}  no-aug {result['base_hv']:.5f}  full {result['full_hv']:.5f}  "
+          f"(non-dominated union: no-aug {result['base_union_hv']:.5f}  full {result['full_union_hv']:.5f})")
+    print("fraction of the full-augmentation gain; probeP cost in no-aug rollouts in brackets")
     for r in result["rows"]:
-        print(f"{r['k']:>3} {r['random']:.5f} {r['fixed']:.5f} {r['oracle']:.5f}   "
-              f"{r['random_frac']:.0%} / {r['fixed_frac']:.0%} / {r['oracle_frac']:.0%}")
+        probe = "  ".join(f"probe{p} {r[f'probe{p}_frac']:.0%} [{r[f'probe{p}_cost']:.1f}]"
+                          for p in result["probes"])
+        print(f"K={r['k']:>2}  random {r['random_frac']:.0%}  fixed {r['fixed_frac']:.0%}  "
+              f"oracle {r['oracle_frac']:.0%}  {probe}")
     if args.out:
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         with open(args.out, "w") as f:
